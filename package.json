@@ -9,6 +9,7 @@
     "test": "node --test table-controls.test.mjs analysis-markdown.test.mjs dashboard-analysis.test.mjs center-charges.test.mjs controls.test.mjs search.test.mjs outbound.test.mjs quick-entry.test.mjs materials.test.mjs cost-tabs.test.mjs sales.test.mjs store-import.test.mjs periods.test.mjs tests.mjs excel.test.mjs domain.test.mjs server.test.mjs scripts/review.test.mjs",
     "admin:init": "node admin.mjs",
     "db:backup": "node backup-db.mjs",
+    "test:sso": "node scripts/check-hub-sso.mjs",
     "test:backup": "python3 -m unittest discover -s deploy/backup -p \"test_*.py\" -v",
     "test:aws-costs": "python3 -m unittest discover -s deploy/aws -p \"test_*.py\" -v",
     "review:build": "node scripts/build-review.mjs",

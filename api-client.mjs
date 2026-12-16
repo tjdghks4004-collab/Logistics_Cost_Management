@@ -1,7 +1,7 @@
 export let session=null,revision=0;
 export async function api(path,options={}){
  const res=await fetch('/api/'+path,{...options,headers:{...(options.body?{'Content-Type':'application/json'}:{}),...(session?{'X-CSRF-Token':session.csrf}:{}),...options.headers}});
- const data=await res.json();if(!res.ok){const error=Error(data.error||'요청에 실패했습니다.');error.status=res.status;throw error;}return data;
+ const data=await res.json();if(!res.ok){if(data.reauth){window.dispatchEvent(new Event('hub-access-revoked'));session=null;document.body.replaceChildren();location.replace('/auth/hub');await new Promise(()=>{});}const error=Error(data.error||'요청에 실패했습니다.');error.status=res.status;throw error;}return data;
 }
 try{session=await api('me');}catch{location.replace('/login.html');await new Promise(()=>{});}
 export async function loadWorkspace(seed){
@@ -14,3 +14,8 @@ export async function loadWorkspace(seed){
 export async function persist(next){const result=await api('state',{method:'PUT',body:JSON.stringify({revision,state:next})});revision=result.revision;return result;}
 
 export async function bulkDeleteCosts(ids){const result=await api('costs/bulk-delete',{method:'POST',body:JSON.stringify({ids,revision})});revision=result.revision;return result;}
+
+// Re-check central access when a tab is opened and while it remains open.
+let accessCheck=false;async function refreshAccess(){if(accessCheck||!session)return;accessCheck=true;try{const current=await api('me');session=current;}catch{}finally{accessCheck=false;}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshAccess();});
+setInterval(()=>{if(!document.hidden)refreshAccess();},30000);

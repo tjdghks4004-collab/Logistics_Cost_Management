@@ -38,6 +38,6 @@ test('unified workbooks reject numeric store codes and values beyond the declare
  const {buildUnifiedTemplate}=await import('./excel.mjs');
  const ctx={...context,countries:[{code:'KR',name:'대한민국'}],centerMasters:[{name:'인천 물류센터',countryCode:'KR'}],groups:[{id:'g1',name:'직영그룹'}]};
  const wb=await buildUnifiedTemplate(ExcelJS,ctx),s=wb.getWorksheet('통합 입력');s.getCell(2,11).value=12;
- assert.throws(()=>workbookLines(wb),/매장코드.*텍스트/);s.getCell(2,11).value='0012';s.getCell(2,32).value=123;
+ assert.throws(()=>workbookLines(wb),/매장코드.*텍스트/);s.getCell(2,11).value='0012';s.getCell(2,s.getRow(1).cellCount+1).value=123;
  assert.throws(()=>workbookLines(wb),/추가 열/);
 });

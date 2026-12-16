@@ -107,7 +107,7 @@ test('shipment aggregation sums KRW only and keeps month, direction and route se
 
 import {costReviewItems,filterCostRecords} from './domain.mjs';
 test('cost review flags optional trade metadata without inventing insurance omissions',()=>{
- const row={domain:'trade',recordType:'cost',incoterm:'CIF',cargoType:'FCL',ciplNo:'C1',internalNo:'I1',chargeGroup:'기타·일괄 청구',currency:'USD',foreignAmount:'100'};
+ const row={domain:'trade',recordType:'cost',incoterm:'CIF',cargoType:'FCL',containerSize:'20FT',ciplNo:'C1',internalNo:'I1',chargeGroup:'기타·일괄 청구',currency:'USD',foreignAmount:'100'};
  assert.deepEqual(costReviewItems(row),[{key:'rateDate',label:'환율 기준일 미지정'}]);assert.deepEqual(costReviewItems({...row,rateDate:'2026-10-01'}),[]);assert.deepEqual(costReviewItems({domain:'center'}),[]);assert.ok(!costReviewItems(row).some(item=>item.label.includes('보험')));
  const missing=costReviewItems({...row,ciplNo:'',internalNo:'',chargeGroup:'',incoterm:'',cargoType:''});assert.equal(missing.filter(item=>item.key==='references').length,2);assert.ok(missing.some(item=>item.key==='group'));
 });
