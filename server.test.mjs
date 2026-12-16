@@ -161,8 +161,8 @@ test('operational controls enforce role, locked finance, restore and batch cance
  assert.equal((await c('/api/state')).data.revision,rev);
  await c('/api/users',{method:'POST',body:{username:'editor',password:pass,role:'editor'}});const ed=client(app.url);await ed('/api/login',{method:'POST',body:{username:'editor',password:pass}});
  const reopened={...doc,periodEvents:[...doc.periodEvents,{...e,id:'open',action:'reopen',reason:'정정 필요'}]};assert.equal((await ed('/api/state',{method:'PUT',body:{revision:rev,state:reopened}})).status,400);await commit(reopened);
- const cancelled=cancelImportBatch(doc,'batch','editor','잘못된 청구서');const result=await ed('/api/state',{method:'PUT',body:{revision:rev,state:cancelled}});assert.equal(result.status,200,JSON.stringify(result.data));rev=result.data.revision;doc=cancelled;
+ const editorCancellation=cancelImportBatch(doc,'batch','editor','잘못된 청구서');assert.equal((await ed('/api/state',{method:'PUT',body:{revision:rev,state:editorCancellation}})).status,403);const cancelled=cancelImportBatch(doc,'batch','admin','잘못된 청구서');await commit(cancelled);
  assert.equal((await put({...doc,periodEvents:[...doc.periodEvents,{...e,id:'again'}]})).status,400);
- const backup=(await c('/api/backup')).data;assert.equal(backup.state.importBatches[0].cancelled.actor,'editor');assert.equal(backup.state.reconciliations.length,1);assert.equal((await c('/api/restore',{method:'POST',body:{revision:rev,currentPassword:pass,backup}})).status,200);
+ const backup=(await c('/api/backup')).data;assert.equal(backup.state.importBatches[0].cancelled.actor,'admin');assert.equal(backup.state.reconciliations.length,1);assert.equal((await c('/api/restore',{method:'POST',body:{revision:rev,currentPassword:pass,backup}})).status,200);
  }finally{await app.close();}
 });

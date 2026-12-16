@@ -60,13 +60,21 @@ function validateState(next,previous=null,restore=false){
  return next;
 }
 function changes(before,after){const result=[];for(const key of Object.keys(after)){if(JSON.stringify(before?.[key])===JSON.stringify(after[key]))continue;if(key==='costs'){const prev=new Map((before?.costs||[]).map(r=>[r.id,r])),now=new Map(after.costs.map(r=>[r.id,r]));for(const [id,row] of now)if(JSON.stringify(prev.get(id))!==JSON.stringify(row))result.push({area:key,operation:prev.has(id)?'수정':'등록',id,before:prev.get(id)||null,after:row});for(const [id,row] of prev)if(!now.has(id))result.push({area:key,operation:'삭제',id,before:row,after:null});}else result.push({area:key,operation:'변경',before:before?.[key]??null,after:after[key]});}return result;}
-export function createApp({dbPath=process.env.LOGISTICS_DB_PATH||resolve(root,'data/logistics.sqlite'),secureCookies=process.env.NODE_ENV==='production'}={}){
+export function createApp({dbPath=process.env.LOGISTICS_DB_PATH||resolve(root,'data/logistics.sqlite'),secureCookies=process.env.NODE_ENV==='production',hub=process.env.HUB_ORIGIN?{origin:process.env.HUB_ORIGIN,secret:process.env.HUB_CLIENT_SECRET}:null}={}){
+ if(hub){const origin=new URL(hub.origin);if(origin.origin!==hub.origin||typeof hub.secret!=='string'||hub.secret.length<32||!(origin.protocol==='https:'||(origin.protocol==='http:'&&['127.0.0.1','localhost'].includes(origin.hostname))))throw Error('Invalid HUB SSO configuration');}
+ if(process.env.NODE_ENV==='production'&&!hub)throw Error('Production requires HUB_ORIGIN and HUB_CLIENT_SECRET');
+ const hubRequest=async(path,data)=>{
+   let response;try{response=await fetch(hub.origin+'/api/sso/'+path,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+hub.secret},body:JSON.stringify({module:'logistics',...data}),signal:AbortSignal.timeout(5000),redirect:'error'});}catch{throw err(503,'허브 인증 서버에 연결할 수 없습니다.');}
+   const result=await response.json();if(!response.ok)throw Object.assign(err(response.status,result.error||'허브 인증이 필요합니다.'),{hubDenied:path==='introspect'&&[401,403].includes(response.status)});return result;
+ };
  if(dbPath!==':memory:'){mkdirSync(dirname(dbPath),{recursive:true,mode:0o700});}
  const db=new DatabaseSync(dbPath);if(dbPath!==':memory:')chmodSync(dbPath,0o600);
  db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT UNIQUE NOT NULL,name TEXT NOT NULL,password_hash TEXT NOT NULL,role TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1);
  CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),csrf TEXT NOT NULL,expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS drafts(user_id INTEGER NOT NULL REFERENCES users(id),slot TEXT NOT NULL,document TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(user_id,slot));
+ CREATE TABLE IF NOT EXISTS hub_accounts(hub_id TEXT PRIMARY KEY,user_id INTEGER UNIQUE NOT NULL REFERENCES users(id));
+ CREATE TABLE IF NOT EXISTS hub_sessions(token_hash TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE,hub_token TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL,document TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at TEXT NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,details TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY,at TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL);`);
@@ -87,9 +95,34 @@ export function createApp({dbPath=process.env.LOGISTICS_DB_PATH||resolve(root,'d
   try{
    const path=new URL(req.url,'http://localhost').pathname,mutating=!['GET','HEAD'].includes(req.method);
    res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','same-origin');
+   const cookies=Object.fromEntries((req.headers.cookie||'').split(';').map(x=>x.trim().split('=')));
+   const redirect=location=>{res.writeHead(302,{Location:location,'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});res.end();};
+   if(hub&&path==='/auth/hub'&&req.method==='GET'){
+     const state=randomBytes(32).toString('hex');res.setHeader('Set-Cookie',`hub_login_state=${state}; HttpOnly; SameSite=Lax; Path=/auth/hub; Max-Age=300${secureCookies?'; Secure':''}`);
+     return redirect(hub.origin+'/sso/authorize?module=logistics&state='+state);
+   }
+   if(hub&&path==='/auth/hub/callback'&&req.method==='GET'){
+     const params=new URL(req.url,'http://localhost').searchParams,state=params.get('state'),code=params.get('code');
+     if(!/^[a-f0-9]{64}$/.test(state||'')||state!==cookies.hub_login_state||!/^[a-f0-9]{64}$/.test(code||''))throw err(400,'로그인 요청을 다시 시작하세요.');
+     const grant=await hubRequest('exchange',{code}),u=grant.user;
+     let account=db.prepare('SELECT users.* FROM hub_accounts JOIN users ON users.id=hub_accounts.user_id WHERE hub_id=?').get(u.id);
+     db.exec('BEGIN IMMEDIATE');try{
+       if(!account){const result=db.prepare('INSERT INTO users(username,name,password_hash,role) VALUES(?,?,?,?)').run('hub.'+u.id,u.username,hashPassword(randomBytes(48).toString('hex')),'viewer');db.prepare('INSERT INTO hub_accounts VALUES(?,?)').run(u.id,result.lastInsertRowid);account=db.prepare('SELECT * FROM users WHERE id=?').get(result.lastInsertRowid);audit(u.username,'hub-account-created',{hubId:u.id,userId:account.id});}
+       if(!account.active)throw err(403,'비활성화된 계정입니다.');
+       const token=randomBytes(32).toString('hex'),csrf=randomBytes(24).toString('hex');
+       db.prepare('DELETE FROM sessions WHERE token_hash=? OR expires<?').run(digest(cookies.logistics_session||''),Date.now());
+       db.prepare('INSERT INTO sessions VALUES(?,?,?,?)').run(digest(token),account.id,csrf,Date.now()+8*3600000);
+       db.prepare('INSERT INTO hub_sessions VALUES(?,?)').run(digest(token),grant.token);
+       db.exec('COMMIT');res.setHeader('Set-Cookie',[`logistics_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800${secureCookies?'; Secure':''}`,`hub_login_state=; HttpOnly; SameSite=Lax; Path=/auth/hub; Max-Age=0${secureCookies?'; Secure':''}`]);
+       return redirect('/');
+     }catch(e){db.exec('ROLLBACK');throw e;}
+   }
+   if(hub&&path==='/login.html'&&req.method==='GET')return redirect('/auth/hub');
    if(path.startsWith('/api/')){
+    if(hub&&['/api/setup','/api/login','/api/password'].includes(path))throw err(403,'허브에서 계정을 관리하세요.');
+    if(hub&&(path==='/api/users'||path.startsWith('/api/users/')))throw err(403,'허브에서 계정과 권한을 관리하세요.');
     if(mutating){if(req.headers.origin!==`${secureCookies?'https':'http'}://${req.headers.host}`)throw err(403,'같은 사이트에서 요청하세요.');if(!req.headers['content-type']?.startsWith('application/json'))throw err(415,'JSON 요청이 필요합니다.');}
-    if(path==='/api/status'&&req.method==='GET')return json(200,{setupRequired:!db.prepare('SELECT id FROM users LIMIT 1').get()});
+    if(path==='/api/status'&&req.method==='GET')return json(200,{sso:!!hub,setupRequired:!hub&&!db.prepare('SELECT id FROM users LIMIT 1').get()});
     if(path==='/api/setup'&&req.method==='POST'){
      if(secureCookies)throw err(403,'공개 서버의 최초 관리자는 서버 터미널에서 npm run admin:init으로 등록하세요.');
      if(db.prepare('SELECT id FROM users LIMIT 1').get())throw err(409,'초기 설정이 이미 완료되었습니다.');
@@ -104,9 +137,17 @@ export function createApp({dbPath=process.env.LOGISTICS_DB_PATH||resolve(root,'d
     }
     const cookie=req.headers.cookie?.split(';').map(s=>s.trim()).find(s=>s.startsWith('logistics_session='))?.slice('logistics_session='.length)||'';
     const session=db.prepare('SELECT sessions.csrf,sessions.token_hash,users.* FROM sessions JOIN users ON users.id=sessions.user_id WHERE token_hash=? AND expires>? AND users.active=1').get(digest(cookie),Date.now());if(!session)throw err(401,'로그인이 필요합니다.');
+    if(hub){
+      const linked=db.prepare('SELECT hub_token FROM hub_sessions WHERE token_hash=?').get(session.token_hash);
+      if(!linked)throw err(401,'허브 로그인이 필요합니다.');
+      const identity=(await hubRequest('introspect',{token:linked.hub_token})).user;
+      const mapping=db.prepare('SELECT hub_id FROM hub_accounts WHERE user_id=?').get(session.id);
+      if(mapping?.hub_id!==identity.id)throw err(401,'계정 연결을 확인하세요.');
+      session.role=identity.logisticsRole;session.username=identity.username;session.name=identity.username;session.hubToken=linked.hub_token;
+    }
     if(mutating&&req.headers['x-csrf-token']!==session.csrf)throw err(403,'세션을 새로고침한 후 다시 시도하세요.');
-    if(path==='/api/me'&&req.method==='GET')return json(200,{user:cleanUser(session),csrf:session.csrf});
-    if(path==='/api/logout'&&req.method==='POST'){db.prepare('DELETE FROM sessions WHERE token_hash=?').run(session.token_hash);res.setHeader('Set-Cookie','logistics_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');return json(200,{ok:true});}
+    if(path==='/api/me'&&req.method==='GET')return json(200,{user:cleanUser(session),csrf:session.csrf,sso:!!hub,hubOrigin:hub?.origin});
+    if(path==='/api/logout'&&req.method==='POST'){if(hub)await hubRequest('logout',{token:session.hubToken});db.prepare('DELETE FROM sessions WHERE token_hash=?').run(session.token_hash);res.setHeader('Set-Cookie','logistics_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');return json(200,{ok:true});}
     if(path==='/api/password'&&req.method==='POST'){const d=await readBody(req);if(!validPassword(d.currentPassword,session.password_hash))throw err(403,'현재 비밀번호를 확인하세요.');credentials({username:session.username,password:d.password});db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(hashPassword(d.password),session.id);db.prepare('DELETE FROM sessions WHERE user_id=?').run(session.id);audit(session.username,'password-change',{});return json(200,{ok:true});}
     if(path==='/api/drafts'){
      if(!['admin','editor'].includes(session.role))throw err(403,'임시 저장은 입력 권한이 필요합니다.');
@@ -126,7 +167,7 @@ export function createApp({dbPath=process.env.LOGISTICS_DB_PATH||resolve(root,'d
     if(path==='/api/audit'&&req.method==='GET'){requireAdmin(session);return json(200,{records:db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT 200').all().map(r=>({...r,details:JSON.parse(r.details)}))});}
     if(path==='/api/backup'&&req.method==='GET'){requireAdmin(session);audit(session.username,'backup-download',{});return json(200,{schemaVersion:1,exportedAt:new Date().toISOString(),...workspace()});}
     if(path==='/api/snapshots'&&req.method==='GET'){requireAdmin(session);return json(200,{snapshots:db.prepare('SELECT id,at,revision FROM snapshots ORDER BY id DESC LIMIT 20').all()});}
-    if(path==='/api/restore'&&req.method==='POST'){requireAdmin(session);const d=await readBody(req);if(!validPassword(d.currentPassword,session.password_hash))throw err(403,'관리자 비밀번호를 확인하세요.');let state;if(d.snapshotId){const s=db.prepare('SELECT document FROM snapshots WHERE id=?').get(Number(d.snapshotId));if(!s)throw err(404,'백업이 없습니다.');state=JSON.parse(s.document);}else{if(d.backup?.schemaVersion!==1)throw err(400,'지원하지 않는 백업입니다.');state=d.backup.state;}return json(200,writeWorkspace(state,d.revision,session,'restore'));}
+    if(path==='/api/restore'&&req.method==='POST'){requireAdmin(session);const d=await readBody(req);if(hub)await hubRequest('verify-password',{token:session.hubToken,password:d.currentPassword});else if(!validPassword(d.currentPassword,session.password_hash))throw err(403,'관리자 비밀번호를 확인하세요.');let state;if(d.snapshotId){const s=db.prepare('SELECT document FROM snapshots WHERE id=?').get(Number(d.snapshotId));if(!s)throw err(404,'백업이 없습니다.');state=JSON.parse(s.document);}else{if(d.backup?.schemaVersion!==1)throw err(400,'지원하지 않는 백업입니다.');state=d.backup.state;}return json(200,writeWorkspace(state,d.revision,session,'restore'));}
     throw err(404,'지원하지 않는 API입니다.');
    }
    if(!['GET','HEAD'].includes(req.method))throw err(405,'허용되지 않는 요청입니다.');
@@ -134,7 +175,7 @@ export function createApp({dbPath=process.env.LOGISTICS_DB_PATH||resolve(root,'d
    const file=path==='/'?'/index.html':path;if(!allowed.has(file))throw err(404,'파일이 없습니다.');
    const full=resolve(root,'.'+file),mime={'.html':'text/html; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8'};
    res.writeHead(200,{'Content-Type':mime[extname(file)]||'application/octet-stream','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(req.method==='HEAD'?'':readFileSync(full));
-  }catch(e){json(e.status||500,{error:e.status?e.message:'서버에서 요청을 처리하지 못했습니다.'});}
+  }catch(e){json(e.status||500,{error:e.status?e.message:'서버에서 요청을 처리하지 못했습니다.',reauth:!!e.hubDenied});}
  });
  return {server,db,initializeAdmin:d=>{credentials(d);db.exec('BEGIN IMMEDIATE');try{if(db.prepare('SELECT id FROM users LIMIT 1').get())throw Error('관리자가 이미 등록되어 있습니다.');db.prepare('INSERT INTO users(username,name,password_hash,role) VALUES(?,?,?,?)').run(d.username,d.name?.slice(0,80)||d.username,hashPassword(d.password),'admin');audit(d.username,'setup-cli',{});db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}},close:()=>new Promise(r=>server.close(()=>{db.close();r();}))};
 }

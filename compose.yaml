@@ -5,10 +5,12 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     environment:
+      HUB_ORIGIN: ${HUB_ORIGIN:-}
+      HUB_CLIENT_SECRET: ${HUB_CLIENT_SECRET:-}
       HOST: 0.0.0.0
       PORT: 3000
       LOGISTICS_DB_PATH: /app/data/logistics.sqlite
-      NODE_ENV: ${NODE_ENV:-development}
+      NODE_ENV: ${NODE_ENV:-production}
     volumes:
       - logistics_data:/app/data
     init: true
