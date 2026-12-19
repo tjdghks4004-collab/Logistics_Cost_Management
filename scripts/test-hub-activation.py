@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -48,7 +49,7 @@ class SwitchTest(unittest.TestCase):
                     subprocess.run(command, check=True, capture_output=True)
                 return ''
             def verify(origin):
-                self.assertEqual((systemd/(args.unit+'.d')/'90-hub-sso.conf').read_text(), '[Service]\nEnvironmentFile="'+str(env)+'"\n')
+                self.assertEqual((systemd/(args.unit+'.d')/'90-hub-sso.conf').read_text(), '[Service]\nEnvironmentFile='+str(env)+'\n')
                 if failure: raise RuntimeError('simulated HTTPS failure')
             with patch.object(m, 'SYSTEMD_ROOT', systemd), patch.object(m.socket, 'gethostname', return_value='test-host'), patch.object(m.os, 'geteuid', return_value=0), patch.object(m, 'run', side_effect=run), patch.object(m, 'config', return_value=('https://hub.example','a'*64)), patch.object(m, 'validate_key'), patch.object(m, 'verify_service', side_effect=verify), patch.object(m.time, 'sleep'):
                 if failure:
@@ -91,6 +92,24 @@ class SwitchTest(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever,daemon=True); thread.start()
         try: m.verify_service('http://127.0.0.1:'+str(server.server_port))
         finally: server.shutdown(); server.server_close(); thread.join()
+
+    def test_environment_file_with_actual_systemd_parser(self):
+        if not shutil.which('systemd-analyze'):
+            self.skipTest('systemd-analyze unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'probe.service'
+            common = '[Unit]\nDescription=Parser regression\nDefaultDependencies=no\n[Service]\nExecStart=/bin/true\n'
+            env = {**os.environ, 'XDG_RUNTIME_DIR': directory}
+            command = ['systemd-analyze','--user','verify','--generators=no','--man=no',str(path)]
+            path.write_text(common+'EnvironmentFile="/etc/example/hub.env"\n')
+            broken = subprocess.run(command, capture_output=True, text=True, env=env)
+            self.assertIn('path is not absolute', broken.stderr)
+            path.write_text(common+m.environment_dropin(Path('/etc/example/hub.env')).replace('[Service]\n',''))
+            fixed = subprocess.run(command, capture_output=True, text=True, env=env)
+            self.assertEqual(fixed.returncode,0,fixed.stderr)
+            self.assertNotIn('EnvironmentFile=',fixed.stderr)
+        for invalid in (Path('relative.env'), Path('/etc/space name.env'), Path('/etc/%x.env')):
+            with self.assertRaises(RuntimeError): m.environment_dropin(invalid)
 
     def test_conflicting_identity_rolls_back_mapping(self):
         with tempfile.TemporaryDirectory() as temp:

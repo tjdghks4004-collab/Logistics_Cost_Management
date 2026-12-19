@@ -114,6 +114,14 @@ def link(database, username, hub_id):
                         json.dumps({'hubId': hub_id, 'userId': user[0], 'username': username})))
 
 
+def environment_dropin(path):
+    value = str(path)
+    if not re.fullmatch(r'/[A-Za-z0-9_./-]+', value):
+        raise RuntimeError('Environment file requires a simple absolute path')
+    # systemd parses this directive as a path, not a shell-quoted argument.
+    return '[Service]\nEnvironmentFile=' + value + '\n'
+
+
 def activate(args):
     if os.geteuid() != 0 or socket.gethostname() != args.expected_host:
         raise RuntimeError('Run as root on the expected logistics host')
@@ -138,6 +146,7 @@ def activate(args):
         if result.returncode or result.stdout != (stage/'app'/name).read_bytes():
             raise RuntimeError('Current source differs from the verified merge; restage before switching')
         run(['/usr/bin/node', '--check', str(stage/'app'/name)])
+    dropin_content = environment_dropin(args.env_file)
     hub_origin, secret = config(args.env_file)
     validate_key(hub_origin, secret)
     recovery = Path(tempfile.mkdtemp(prefix='logistics-sso-switch-', dir=root.parent))
@@ -160,8 +169,7 @@ def activate(args):
         link(database, args.local_username, args.hub_user_id)
         for name in FILES: install(stage/'app'/name, root/name)
         dropin.parent.mkdir(mode=0o755, exist_ok=True)
-        if any(c in str(args.env_file) for c in '\n\r"%'): raise RuntimeError('Invalid environment path')
-        dropin.write_text('[Service]\nEnvironmentFile="'+str(args.env_file)+'"\n')
+        dropin.write_text(dropin_content)
         dropin.chmod(0o644)
         run(['systemctl', 'daemon-reload'])
         run(['systemctl', 'start', unit])
